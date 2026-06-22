@@ -566,52 +566,81 @@ export default function DataPermute(){
   },[]);
 
   // ── Chargement ──
-  const loadFile=useCallback(file=>{
+  const loadFile=useCallback(async file=>{
     if(!file)return;
     const ext=file.name.split(".").pop().toLowerCase();
     const isSpreadsheet=["xlsx","xls","ods"].includes(ext);
-    const reader=new FileReader();
+
+    // Lire le fichier en ArrayBuffer
+    let rawBuf;
+    try{ rawBuf=await file.arrayBuffer(); }
+    catch(e){ notify("✕ Erreur lecture : "+e.message); return; }
+
+    // ── Détection GZIP : magic bytes 1f 8b ──
+    const header=new Uint8Array(rawBuf.slice(0,2));
+    const isGzip=header[0]===0x1f&&header[1]===0x8b;
+    let buf=rawBuf;
+    let wasGzip=false;
+
+    if(isGzip){
+      try{
+        // DecompressionStream API — disponible dans tous les navigateurs modernes
+        const ds=new DecompressionStream("gzip");
+        const writer=ds.writable.getWriter();
+        const reader=ds.readable.getReader();
+        writer.write(new Uint8Array(rawBuf));
+        writer.close();
+        const chunks=[];
+        while(true){
+          const {done,value}=await reader.read();
+          if(done)break;
+          chunks.push(value);
+        }
+        const total=chunks.reduce((s,c)=>s+c.length,0);
+        const decompressed=new Uint8Array(total);
+        let offset=0;
+        for(const chunk of chunks){ decompressed.set(chunk,offset); offset+=chunk.length; }
+        buf=decompressed.buffer;
+        wasGzip=true;
+      }catch(e){
+        notify("✕ Décompression GZIP échouée : "+e.message);
+        return;
+      }
+    }
 
     if(isSpreadsheet){
-      reader.onload=e=>{
-        try{
-          const wb=XLSX.read(e.target.result,{type:"array"});
-          // Parser tous les onglets pour le sélecteur
-          const sheets=wb.SheetNames.map(name=>{
-            const ws=wb.Sheets[name];
-            const aoa=XLSX.utils.sheet_to_json(ws,{header:1,defval:"",raw:false});
-            return {name, rows:aoa.map(row=>row.map(c=>String(c??"").trim()))};
-          });
-          setSheetSelectorData({fileName:file.name, ext, sheets});
-          setSelectedSheet(sheets[0]?.name||"");
-          notify(`✓ ${file.name} chargé — ${sheets.length} onglet(s) — choisir un onglet`);
-        }catch(err){
-          notify("✕ Erreur lecture tableur : "+(err.message||String(err)));
-        }
-      };
-      reader.readAsArrayBuffer(file);
+      try{
+        const wb=XLSX.read(buf,{type:"array"});
+        const sheets=wb.SheetNames.map(name=>{
+          const ws=wb.Sheets[name];
+          const aoa=XLSX.utils.sheet_to_json(ws,{header:1,defval:"",raw:false});
+          return {name, rows:aoa.map(row=>row.map(c=>String(c??"").trim()))};
+        });
+        setSheetSelectorData({fileName:file.name, ext, sheets});
+        setSelectedSheet(sheets[0]?.name||"");
+        notify(`✓ ${file.name} chargé — ${sheets.length} onglet(s) — choisir un onglet`);
+      }catch(err){
+        notify("✕ Erreur lecture tableur : "+(err.message||String(err)));
+      }
       return;
     }
 
-    // CSV / TSV / TXT
-    reader.onload=e=>{
-      const buf=e.target.result;
-      const enc=detectEncoding(buf);
-      const text=decodeBuffer(buf,enc.enc);
-      const delim=detectDelimiter(text);
-      const parsed=parseCSV(text,delim);
-      const geo=detectGeoColumns(parsed[0]||[]);
-      setFileName(file.name);setRawBuffer(buf);setRawText(text);setRows(parsed);
-      setDetectedEnc(enc);setInputEnc(enc.enc);setOutputEnc(enc.enc);
-      setDetectedDelim(delim);setInputDelim(delim);
-      setOutputDelim(delim===";"?",":";");
-      setGeoConfig(geo);initCols(parsed);recomputeTypes(parsed);
-      setDateFormats({});setColTypesOverride({});setDictCandidates(null);setDictPDFBuffer(null);
-      setSavedSheetData(null);setCurrentSheetName("");setRenameGeoForExport(false);setExportFileName("");
-      setStep("loaded");setActiveTab("données");
-      notify(`✓ ${file.name} — ${parsed.length-1} lignes · ${DD[delim]} · ${enc.confidence}`);
-    };
-    reader.readAsArrayBuffer(file);
+    // CSV / TSV / TXT (éventuellement décompressé)
+    const enc=detectEncoding(buf);
+    const text=decodeBuffer(buf,enc.enc);
+    const delim=detectDelimiter(text);
+    const parsed=parseCSV(text,delim);
+    const geo=detectGeoColumns(parsed[0]||[]);
+    setFileName(file.name);setRawBuffer(buf);setRawText(text);setRows(parsed);
+    setDetectedEnc(enc);setInputEnc(enc.enc);setOutputEnc(enc.enc);
+    setDetectedDelim(delim);setInputDelim(delim);
+    setOutputDelim(delim===";"?",":";");
+    setGeoConfig(geo);initCols(parsed);recomputeTypes(parsed);
+    setDateFormats({});setColTypesOverride({});setDictCandidates(null);setDictPDFBuffer(null);
+    setSavedSheetData(null);setCurrentSheetName("");setRenameGeoForExport(false);setExportFileName("");
+    setStep("loaded");setActiveTab("données");
+    const gzipNote=wasGzip?" · GZIP décompressé":"";
+    notify(`✓ ${file.name} — ${parsed.length-1} lignes · ${DD[delim]} · ${enc.confidence}${gzipNote}`);
   },[]);
 
   // Confirmer la sélection d'un onglet tableur
@@ -945,11 +974,11 @@ export default function DataPermute(){
                 <div className="dz-title">Déposer un fichier ou cliquer pour parcourir</div>
                 <div className="dz-sub">Glisser-déposer ou cliquer</div>
                 <div className="dz-formats">
-                  {["CSV","TSV","XLSX","XLS","ODS"].map(f=><span key={f} className="dz-fmt">{f}</span>)}
+                  {["CSV","TSV","XLSX","XLS","ODS","GZ"].map(f=><span key={f} className="dz-fmt">{f}</span>)}
                 </div>
               </>
             )}
-            <input ref={fileRef} type="file" accept=".csv,.txt,.tsv,.xlsx,.xls,.ods" style={{display:"none"}} onChange={e=>loadFile(e.target.files[0])}/>
+            <input ref={fileRef} type="file" accept=".csv,.tsv,.txt,.csv.gz,.gz,.xlsx,.xls,.ods" style={{display:"none"}} onChange={e=>loadFile(e.target.files[0])}/>
           </DropZone>
           {step!=="idle"&&detectedEnc&&(
             <div style={{marginTop:12,display:"flex",gap:7,flexWrap:"wrap",alignItems:"center"}}>
